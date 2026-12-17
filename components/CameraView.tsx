@@ -9,6 +9,7 @@ import {
 } from 'react-native';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { useIntercom } from '../context/IntercomContext';
+import { stopAllTones } from '../services/tallySoundService';
 import { BrandedTopBar } from './BrandedTopBar';
 import { CrewAuthModal } from './CrewAuthModal';
 
@@ -55,6 +56,13 @@ export const CameraView: React.FC = () => {
       deactivateKeepAwake(KEEP_AWAKE_TAG);
     };
   }, [isKeepAwake]);
+
+  // Ensure all tally tones, intervals, and oscillators stop immediately on unmount
+  useEffect(() => {
+    return () => {
+      stopAllTones();
+    };
+  }, []);
 
   const toggleKeepAwake = () => {
     setIsKeepAwake((prev) => !prev);

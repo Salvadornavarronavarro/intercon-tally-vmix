@@ -14,9 +14,12 @@ export interface TallyVolumeConfig {
 const DEFAULT_VOLUMES: TallyVolumeConfig = {
   // Boosted by +1.5 dB (factor 1.1885): 0.5 -> 0.5943
   previewVolume: 0.5943,
-  // Boosted by +1.5 dB (factor 1.1885): 0.15 -> 0.1783
-  programVolume: 0.1783,
+  // Calibrated for lower-pitched PROGRAM alert & 4-beep reminders
+  programVolume: 0.28,
 };
+
+const PROGRAM_INITIAL_TONE_MS = 2000;
+const PROGRAM_REMINDER_INTERVAL_MS = 7000;
 
 /**
  * TallySoundService
@@ -34,9 +37,36 @@ export class TallySoundService {
   private programVolume = DEFAULT_VOLUMES.programVolume;
 
   private isInitializingSession = false;
-  private isProcessingProgram = false;
+  private isProgramActive = false;
+  private programGeneration = 0;
+  private programInitialTimeoutId: any = null;
+  private programReminderIntervalId: any = null;
+  private programSequenceTimeouts: any[] = [];
   private previewGeneration = 0;
   private previewSequenceTimeouts: any[] = [];
+
+  private cancelProgramSequence() {
+    this.isProgramActive = false;
+    this.programGeneration++;
+    if (this.programInitialTimeoutId) {
+      clearTimeout(this.programInitialTimeoutId);
+      this.programInitialTimeoutId = null;
+    }
+    if (this.programReminderIntervalId) {
+      clearInterval(this.programReminderIntervalId);
+      this.programReminderIntervalId = null;
+    }
+    for (const t of this.programSequenceTimeouts) {
+      clearTimeout(t);
+    }
+    this.programSequenceTimeouts = [];
+    if (this.programSound) {
+      this.programSound.stopAsync().catch(() => {});
+    }
+    if (this.currentState === 'PROGRAM') {
+      this.currentState = 'IDLE';
+    }
+  }
 
   private cancelPreviewSequence() {
     this.previewGeneration++;
@@ -168,25 +198,66 @@ export class TallySoundService {
   };
 
   /**
+   * Plays a short 4-beep pattern ("pi pi pi pi" — 4 brief pulses) using the lower-pitched
+   * PROGRAM audio asset while the camera remains live in PROGRAM.
+   */
+  private playProgramReminderBurst(sound: Audio.Sound, gen: number): void {
+    if (this.programGeneration !== gen || !this.isProgramActive) return;
+
+    // Clear any leftover pulse timeouts from a prior burst
+    for (const t of this.programSequenceTimeouts) {
+      clearTimeout(t);
+    }
+    this.programSequenceTimeouts = [];
+
+    const pulseDurationMs = 65;
+    const silenceDurationMs = 85;
+    const cycleMs = pulseDurationMs + silenceDurationMs; // 150ms per pulse
+
+    for (let i = 0; i < 4; i++) {
+      const startOffset = i * cycleMs;
+      const stopOffset = startOffset + pulseDurationMs;
+
+      const tStart = setTimeout(async () => {
+        if (this.programGeneration !== gen || !this.isProgramActive) return;
+        try {
+          await sound.setVolumeAsync(this.programVolume);
+          await sound.replayAsync({
+            shouldPlay: true,
+            isLooping: false,
+            positionMillis: 0,
+          });
+        } catch {}
+      }, startOffset);
+      this.programSequenceTimeouts.push(tStart);
+
+      const tStop = setTimeout(async () => {
+        if (this.programGeneration !== gen) return;
+        try {
+          await sound.stopAsync();
+        } catch {}
+      }, stopOffset);
+      this.programSequenceTimeouts.push(tStop);
+    }
+  }
+
+  /**
    * Plays the Preview Tone (PREVIEW).
    * Plays an acoustic sequence of exactly three subtle, distinct pulses ("pip - pip - pip"):
    * - 80ms tone, 120ms silence, repeated 3 times, then stops completely.
-   * - Gracefully cancels any ongoing preview loop to prevent overlapping or distortion.
+   * - Immediately cancels any active PROGRAM or previous PREVIEW sequence to prevent overlap.
    */
   async playPreviewTone(): Promise<void> {
+    this.cancelProgramSequence();
     this.cancelPreviewSequence();
     const currentGen = ++this.previewGeneration;
 
     try {
       await this.initAudioSession();
-
-      // If program tone is currently looping, stop it when transitioning to preview
-      if (this.currentState === 'PROGRAM') {
-        await this.stopProgramTone();
-      }
+      if (this.previewGeneration !== currentGen) return;
 
       const sound = await this.loadPreviewSound();
-      if (!sound) return;
+      if (!sound || this.previewGeneration !== currentGen) return;
 
       this.currentState = 'PREVIEW';
       await sound.setVolumeAsync(this.previewVolume);
@@ -258,45 +329,68 @@ export class TallySoundService {
   }
 
   /**
-   * Starts the Live/Program Tone (PROGRAM).
-   * A continuous, low-volume, non-intrusive tone loop designed to let the camera know they are live/on air
-   * without overpowering incoming director speech.
+   * Starts the Live/Program Audio Feedback (PROGRAM):
+   * 1. Plays a steady alert tone for exactly 2 seconds, then stops immediately.
+   * 2. While the camera remains in PROGRAM, plays a short 4-beep pattern every 7 seconds.
+   * Idempotent if already in PROGRAM.
    */
   async startProgramTone(): Promise<void> {
-    if (this.isProcessingProgram) return;
-    this.isProcessingProgram = true;
+    if (this.isProgramActive && this.currentState === 'PROGRAM') return;
+
+    this.cancelPreviewSequence();
+    this.cancelProgramSequence();
+
+    this.isProgramActive = true;
+    this.currentState = 'PROGRAM';
+    const currentGen = this.programGeneration;
 
     try {
       await this.initAudioSession();
-
-      // Stop preview beep if it was playing
-      await this.stopPreviewTone();
+      if (this.programGeneration !== currentGen || !this.isProgramActive) return;
 
       const sound = await this.loadProgramSound();
-      if (!sound) return;
+      if (!sound || this.programGeneration !== currentGen || !this.isProgramActive) return;
 
       const status = await sound.getStatusAsync();
+      if (this.programGeneration !== currentGen || !this.isProgramActive) return;
+
       if (status.isLoaded) {
         await sound.setVolumeAsync(this.programVolume);
         await sound.setIsLoopingAsync(true);
+        await sound.playFromPositionAsync(0);
 
-        if (!status.isPlaying) {
-          await sound.playFromPositionAsync(0);
-        }
+        // Stop the continuous initial tone after exactly 2 seconds
+        this.programInitialTimeoutId = setTimeout(async () => {
+          this.programInitialTimeoutId = null;
+          if (this.programGeneration !== currentGen) return;
+          try {
+            await sound.setIsLoopingAsync(false);
+            await sound.stopAsync();
+          } catch {}
+        }, PROGRAM_INITIAL_TONE_MS);
+
+        // Trigger the 4-beep reminder pattern every 7 seconds while remaining in PROGRAM
+        this.programReminderIntervalId = setInterval(() => {
+          if (this.programGeneration !== currentGen || !this.isProgramActive) {
+            if (this.programReminderIntervalId) {
+              clearInterval(this.programReminderIntervalId);
+              this.programReminderIntervalId = null;
+            }
+            return;
+          }
+          this.playProgramReminderBurst(sound, currentGen);
+        }, PROGRAM_REMINDER_INTERVAL_MS);
       }
-
-      this.currentState = 'PROGRAM';
     } catch (error) {
       console.warn('[TallySoundService] Error starting program tone:', error);
-    } finally {
-      this.isProcessingProgram = false;
     }
   }
 
   /**
-   * Stops the continuous Program tone loop if running.
+   * Immediately cancels all Program timers (2s tone & 7s interval) and stops playback.
    */
   async stopProgramTone(): Promise<void> {
+    this.cancelProgramSequence();
     try {
       if (this.programSound) {
         const status = await this.programSound.getStatusAsync();

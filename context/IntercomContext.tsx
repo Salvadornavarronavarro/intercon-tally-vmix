@@ -90,7 +90,7 @@ export const IntercomProvider: React.FC<IntercomProviderProps> = ({ children }) 
   const [participantsList, setParticipantsList] = useState<Participant[]>([]);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected');
   const [isMutedByDirector, setIsMutedByDirector] = useState<boolean>(false);
-  const [isProgramOverlap, setIsProgramOverlap] = useState<boolean>(false);
+  const [isProgramOverlap] = useState<boolean>(false);
   const [authSession, setAuthSession] = useState<AuthSession | null>(() => authService.getSession());
 
   const currentUserRef = useRef<Participant | null>(currentUser);
@@ -102,104 +102,70 @@ export const IntercomProvider: React.FC<IntercomProviderProps> = ({ children }) 
   const activePreviewCameraRef = useRef<string | null>(activePreviewCamera);
   activePreviewCameraRef.current = activePreviewCamera;
 
-  const overlapTimerRef = useRef<any>(null);
-  const previousProgramCameraRef = useRef<string | null>(null);
+  const previousTallyStateRef = useRef<TallyState>('idle');
 
-  // Calculate current device's tally status (active program camera or in 2-second cut overlap)
+  const userRole = currentUser?.role;
+  const userCameraId = currentUser?.cameraId;
+
+  // Calculate current device's tally status
   const currentTallyState: TallyState = useMemo(() => {
-    if (!currentUser || currentUser.role !== 'camera' || !currentUser.cameraId) {
+    if (userRole !== 'camera' || !userCameraId) {
       return 'idle';
     }
-    if (currentUser.cameraId === activeProgramCamera || isProgramOverlap) {
+    if (userCameraId === activeProgramCamera) {
       return 'program';
     }
-    if (currentUser.cameraId === activePreviewCamera) {
+    if (userCameraId === activePreviewCamera) {
       return 'preview';
     }
     return 'idle';
-  }, [currentUser, activeProgramCamera, activePreviewCamera, isProgramOverlap]);
+  }, [userRole, userCameraId, activeProgramCamera, activePreviewCamera]);
 
-  // Acoustic Tally Feedback Synchronization & 2-Second PROGRAM Overlap
+  // Acoustic Tally Feedback Synchronization:
+  // - Entering PROGRAM: plays 2-second steady lower-pitched tone, then 4-beep pattern every 7s while remaining live
+  // - Leaving PROGRAM (to PREVIEW or IDLE): immediately cancels all pending timers and stops active oscillators
   useEffect(() => {
     // 1. Strict Director acoustic isolation: Director device NEVER plays tally tones
-    if (!currentUser || currentUser.role !== 'camera' || !currentUser.cameraId) {
-      if (overlapTimerRef.current) {
-        clearTimeout(overlapTimerRef.current);
-        overlapTimerRef.current = null;
-      }
-      setIsProgramOverlap(false);
-      previousProgramCameraRef.current = null;
+    if (userRole !== 'camera' || !userCameraId) {
+      previousTallyStateRef.current = 'idle';
       stopAllTones();
       return;
     }
 
-    const myCamId = currentUser.cameraId;
-    const prevProgramCam = previousProgramCameraRef.current;
-    previousProgramCameraRef.current = activeProgramCamera;
+    const nextState: TallyState =
+      activeProgramCamera === userCameraId
+        ? 'program'
+        : activePreviewCamera === userCameraId
+        ? 'preview'
+        : 'idle';
 
-    // 2. 2-Second Cut Overlap: If this camera was ON AIR and just got cut
-    if (prevProgramCam === myCamId && activeProgramCamera !== myCamId) {
-      console.log(`[IntercomContext] Camera ${myCamId} cut from Program -> initiating 2000ms overlap tone`);
-      setIsProgramOverlap(true);
-
-      if (overlapTimerRef.current) {
-        clearTimeout(overlapTimerRef.current);
-      }
-
-      overlapTimerRef.current = setTimeout(() => {
-        overlapTimerRef.current = null;
-        setIsProgramOverlap(false);
-        console.log(`[IntercomContext] Camera ${myCamId} 2000ms overlap ended`);
-
-        // After 2000ms overlap, transition to preview or idle
-        const currentPgm = activeProgramCameraRef.current;
-        const currentPvw = activePreviewCameraRef.current;
-        if (currentPgm === myCamId) {
-          startProgramTone();
-        } else if (currentPvw === myCamId) {
-          playPreviewTone();
-        } else {
-          stopAllTones();
-        }
-      }, 2000);
+    const prevState = previousTallyStateRef.current;
+    if (nextState === prevState) {
       return;
     }
 
-    // 3. Camera is ON AIR / PROGRAM
-    if (activeProgramCamera === myCamId) {
-      if (overlapTimerRef.current) {
-        clearTimeout(overlapTimerRef.current);
-        overlapTimerRef.current = null;
-      }
-      setIsProgramOverlap(false);
-      console.log(`[IntercomContext] Camera ${myCamId} is ON AIR -> startProgramTone()`);
+    previousTallyStateRef.current = nextState;
+
+    if (nextState === 'program') {
+      console.log(`[IntercomContext] Camera ${userCameraId} entered PROGRAM (${prevState} -> program) -> startProgramTone()`);
       startProgramTone();
       return;
     }
 
-    // 4. If currently in 2-second overlap, keep sounding program tone until timer completes
-    if (overlapTimerRef.current) {
-      return;
-    }
-
-    // 5. Camera is in STANDBY / PREVIEW
-    if (activePreviewCamera === myCamId) {
-      console.log(`[IntercomContext] Camera ${myCamId} is on PREVIEW -> playPreviewTone()`);
+    if (nextState === 'preview') {
+      console.log(`[IntercomContext] Camera ${userCameraId} entered PREVIEW (${prevState} -> preview) -> playPreviewTone()`);
       playPreviewTone();
       return;
     }
 
-    // 6. Camera is IDLE / OFF-AIR
+    console.log(`[IntercomContext] Camera ${userCameraId} entered IDLE (${prevState} -> idle) -> stopAllTones()`);
     stopAllTones();
-  }, [currentUser, activeProgramCamera, activePreviewCamera]);
+  }, [userRole, userCameraId, activeProgramCamera, activePreviewCamera]);
 
   // Clean up any playing tones and connections when provider unmounts
   useEffect(() => {
     return () => {
-      if (overlapTimerRef.current) {
-        clearTimeout(overlapTimerRef.current);
-        overlapTimerRef.current = null;
-      }
+      previousTallyStateRef.current = 'idle';
       stopAllTones();
       signalingService.disconnect();
       webrtcAudioService.endAudioCall();
@@ -438,12 +404,7 @@ export const IntercomProvider: React.FC<IntercomProviderProps> = ({ children }) 
     await webrtcAudioService.endAudioCall();
     await stopAllTones();
 
-    if (overlapTimerRef.current) {
-      clearTimeout(overlapTimerRef.current);
-      overlapTimerRef.current = null;
-    }
-    setIsProgramOverlap(false);
-    previousProgramCameraRef.current = null;
+    previousTallyStateRef.current = 'idle';
 
     setCurrentUser(null);
     setCurrentRoomId(null);
